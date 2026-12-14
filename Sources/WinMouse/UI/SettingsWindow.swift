@@ -19,13 +19,11 @@ final class SettingsWindow: NSObject {
     private var statusLabel: NSTextField!
     private var authButton: NSButton!
     private var enableCheck: NSButton!
-    private var mouseOnlyCheck: NSButton!
     private var modeSegments: NSSegmentedControl!
     private var multiplierValue: NSTextField!
     private var multiplierSlider: NSSlider!
     private var dpiAnchorCheck: NSButton!
     private var dpiPopUp: NSPopUpButton!
-    private var pollHzPopUp: NSPopUpButton!
     private var curveView: CurveGraphView!
     private var monitorLine1: NSTextField!
     private var monitorLine2: NSTextField!
@@ -35,6 +33,12 @@ final class SettingsWindow: NSObject {
     private var scrollSpeedValue: NSTextField!
     private var scrollSpeedSlider: NSSlider!
     private var scrollInvertCheck: NSButton!
+    private var smoothCheck: NSButton!
+    private var smoothnessSlider: NSSlider!
+    private var smoothnessValue: NSTextField!
+    private var accelCheck: NSButton!
+    private var modifiersCheck: NSButton!
+    private var scrollMonitorLine: NSTextField!
     private var remapCheck: NSButton!
 
     // 关于页
@@ -42,7 +46,6 @@ final class SettingsWindow: NSObject {
     private var updateButton: NSButton!
 
     private static let dpiOptions: [Double] = [400, 800, 1200, 1600, 3200, 6400]
-    private static let pollHzOptions: [Double] = [125, 250, 500, 1000, 2000, 4000, 8000]
     private static let width: CGFloat = 540
     private static let margin: CGFloat = 24
     private static let labelColumn: CGFloat = 76
@@ -122,17 +125,59 @@ final class SettingsWindow: NSObject {
                                               m.curveGain, m.gain / max(m.curveGain, 0.0001), m.gain)
         }
 
-        if m.uptime == 0 {
-            sourceLabel.stringValue = "输入来源：等待鼠标移动…"
-            sourceLabel.textColor = .secondaryLabelColor
-        } else if m.rawInput {
-            let scale = m.systemScale > 0 ? String(format: "，已绕过 macOS 自身缩放 ×%.2f", m.systemScale) : ""
-            sourceLabel.stringValue = "输入来源：设备原始计数 ✓" + scale
-            sourceLabel.textColor = .secondaryLabelColor
+        refreshScrollMonitor()
+
+        refreshNativeStatus(s, m)
+    }
+
+    /// 原生曲线的应用状态
+    private func refreshNativeStatus(_ s: Settings, _ m: EventTap.MonitorSample) {
+        let st = PointerAccel.shared.status
+        var text: String
+        var color = NSColor.secondaryLabelColor
+        if !s.enabled {
+            text = "已暂停：鼠标使用 macOS 自带加速"
+        } else if !st.available {
+            text = "无法连接系统 HID 服务，原生曲线未生效"
+            color = .systemOrange
+        } else if st.applied == 0 {
+            text = st.failed > 0 ? "原生曲线写入失败（\(st.failed) 个设备）" : "未识别到鼠标，原生曲线未应用"
+            color = .systemOrange
         } else {
-            sourceLabel.stringValue = "输入来源：macOS 增量（未取到原始计数）——请关闭系统“指针加速”"
-            sourceLabel.textColor = .systemOrange
+            text = String(format: "系统原生曲线已应用到 %d 个鼠标服务 ✓（拟合误差 ≤%.0f%%）",
+                          st.applied, st.maxError * 100)
+            if st.overrodeSystem { text += "，已临时覆盖系统“指针加速”关闭" }
+            if m.uptime > 0, m.systemScale > 0 {
+                text += String(format: " ｜ 近期实测 ×%.2f", m.systemScale)
+            }
         }
+        if sourceLabel.stringValue != text { sourceLabel.stringValue = text }
+        sourceLabel.textColor = color
+    }
+
+    /// 滚轮页的实时监测：最近一格的格数来源、加速倍率与实际距离
+    private func refreshScrollMonitor() {
+        let s = Settings.shared
+        let text: String
+        var color = NSColor.secondaryLabelColor
+        if !s.enabled || !s.scrollEnabled {
+            text = "已暂停"
+        } else if !s.scrollSmooth {
+            text = "平滑滚动已关闭：macOS 自带滚动 × 速度倍率"
+        } else {
+            let m = EventTap.shared.scrollMonitor
+            if m.uptime == 0 {
+                text = "滚动鼠标滚轮查看实时数据"
+            } else {
+                let tag = m.precise ? "⌥ 精细 · " : (m.horizontal ? "⇧ 横向 · " : "")
+                text = String(format: "%@%@ %.2f 格 ｜ 加速 ×%.2f ｜ 本格 %.0f pt",
+                              tag, m.rawInput ? "原始" : "按事件计", m.ticks, m.gain,
+                              m.ticks * m.step * m.gain)
+                if !m.rawInput { color = .systemOrange }
+            }
+        }
+        if scrollMonitorLine.stringValue != text { scrollMonitorLine.stringValue = text }
+        scrollMonitorLine.textColor = color
     }
 
     // MARK: - 动作
@@ -156,10 +201,6 @@ final class SettingsWindow: NSObject {
     @objc private func enableChanged(_ sender: NSButton) {
         Settings.shared.enabled = (sender.state == .on)
         (NSApp.delegate as? AppDelegate)?.refreshState()
-    }
-
-    @objc private func mouseOnlyChanged(_ sender: NSButton) {
-        Settings.shared.mouseOnly = (sender.state == .on)
     }
 
     @objc private func pickMode(_ sender: NSSegmentedControl) {
@@ -186,13 +227,6 @@ final class SettingsWindow: NSObject {
         }
     }
 
-    @objc private func pollHzChanged(_ sender: NSPopUpButton) {
-        if let v = sender.selectedItem?.representedObject as? Double {
-            Settings.shared.pollHz = v
-            refreshCurve()
-        }
-    }
-
     @objc private func scrollSpeedChanged(_ sender: NSSlider) {
         let m = Self.fromSlider(sender.doubleValue)
         Settings.shared.scrollSpeed = m
@@ -201,6 +235,25 @@ final class SettingsWindow: NSObject {
 
     @objc private func scrollInvertChanged(_ sender: NSButton) {
         Settings.shared.scrollInvert = (sender.state == .on)
+    }
+
+    @objc private func smoothChanged(_ sender: NSButton) {
+        Settings.shared.scrollSmooth = (sender.state == .on)
+        syncControls()
+    }
+
+    @objc private func smoothnessChanged(_ sender: NSSlider) {
+        let ms = (sender.doubleValue / 10).rounded() * 10
+        Settings.shared.scrollSmoothness = ms / 1000
+        smoothnessValue.stringValue = String(format: "%.0f ms", ms)
+    }
+
+    @objc private func accelChanged(_ sender: NSButton) {
+        Settings.shared.scrollAcceleration = (sender.state == .on)
+    }
+
+    @objc private func modifiersChanged(_ sender: NSButton) {
+        Settings.shared.scrollModifiers = (sender.state == .on)
     }
 
     @objc private func remapChanged(_ sender: NSButton) {
@@ -270,8 +323,6 @@ final class SettingsWindow: NSObject {
 
         enableCheck = NSButton(checkboxWithTitle: "启用（接管鼠标移动）",
                                target: self, action: #selector(enableChanged(_:)))
-        mouseOnlyCheck = NSButton(checkboxWithTitle: "仅接管鼠标，放行触控板与绘图板",
-                                  target: self, action: #selector(mouseOnlyChanged(_:)))
 
         modeSegments = NSSegmentedControl(labels: ["Windows 曲线（EPP 开）", "纯线性（EPP 关）"],
                                           trackingMode: .selectOne,
@@ -282,16 +333,6 @@ final class SettingsWindow: NSObject {
         multiplierSlider = NSSlider(value: 0, minValue: log2(0.2), maxValue: log2(8.0),
                                     target: self, action: #selector(multiplierChanged(_:)))
         multiplierValue = valueLabel("×1.00")
-
-        pollHzPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
-        pollHzPopUp.target = self
-        pollHzPopUp.action = #selector(pollHzChanged(_:))
-        pollHzPopUp.addItem(withTitle: "自动（按 HID 事件）")
-        pollHzPopUp.lastItem?.representedObject = 0.0
-        for hz in Self.pollHzOptions {
-            pollHzPopUp.addItem(withTitle: "\(Int(hz)) Hz")
-            pollHzPopUp.lastItem?.representedObject = hz
-        }
 
         dpiPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
         dpiPopUp.target = self
@@ -306,11 +347,9 @@ final class SettingsWindow: NSObject {
         let form = formGrid([
             ("状态", hstack(statusLabel, authButton)),
             ("接管", enableCheck),
-            ("", mouseOnlyCheck),
+            ("", hintLabel("曲线写进 macOS 原生指针加速，只作用于鼠标；触控板与绘图板不受影响。")),
             ("曲线模式", modeSegments),
             ("灵敏度", sliderRow(multiplierSlider, multiplierValue)),
-            ("回报率", pollHzPopUp),
-            ("", hintLabel("自动 = 按 HID 事件逐报计算，与 Windows 一致；无线鼠标事件抖动大时可手动指定。")),
             ("鼠标 DPI", hstack(dpiPopUp, dpiAnchorCheck)),
             ("", hintLabel("DPI 用于换算手速显示。Windows 不识别 DPI，曲线默认只看计数；勾选锚定后拐点按 400dpi 手速固定。")),
         ])
@@ -331,7 +370,7 @@ final class SettingsWindow: NSObject {
             section("实时曲线"),
             curveView,
             monitorLine1, monitorLine2, sourceLabel,
-            hintLabel("校准：同一只鼠标、同样 DPI，两台电脑上移动相同手上距离，调“灵敏度”到光标行程一致；先中速，再验证慢速与快速甩动。读到原始计数时 macOS 的“跟踪速度”不再起作用。",
+            hintLabel("校准：同一只鼠标、同样 DPI，两台电脑上移动相同手上距离，调“灵敏度”到光标行程一致；先中速，再验证慢速与快速甩动。接管期间 macOS 的“跟踪速度”不再起作用。",
                       width: Self.width - Self.margin * 2),
         ])
         stack.setCustomSpacing(16, after: form)
@@ -349,7 +388,7 @@ final class SettingsWindow: NSObject {
         curveView.gainAt = { c in
             let s = Settings.shared
             return TransferFunction(mode: s.mode, multiplier: 1, dpi: s.dpi,
-                                    dpiCompensation: s.dpiCompensation, pollHz: s.pollHz)
+                                    dpiCompensation: s.dpiCompensation)
                 .gain(reportCounts: c)
         }
         if s.mode == .windowsCurve {
@@ -368,13 +407,32 @@ final class SettingsWindow: NSObject {
         scrollSpeedValue = valueLabel("×1.00")
         scrollInvertCheck = NSButton(checkboxWithTitle: "反转滚轮方向（仅鼠标）",
                                      target: self, action: #selector(scrollInvertChanged(_:)))
+        smoothCheck = NSButton(checkboxWithTitle: "启用平滑滚动（每格固定距离，跟随屏幕刷新逐帧滚动）",
+                               target: self, action: #selector(smoothChanged(_:)))
+        let range = SmoothScroller.durationRange
+        smoothnessSlider = NSSlider(value: SmoothScroller.defaultDuration * 1000,
+                                    minValue: range.lowerBound * 1000, maxValue: range.upperBound * 1000,
+                                    target: self, action: #selector(smoothnessChanged(_:)))
+        smoothnessValue = valueLabel("250 ms")
+        accelCheck = NSButton(checkboxWithTitle: "快速连滚时加速（一格一格慢滚保持线性，最多 ×4）",
+                              target: self, action: #selector(accelChanged(_:)))
+        modifiersCheck = NSButton(checkboxWithTitle: "修饰键：⇧ 横向滚动 · ⌥ 精细滚动",
+                                  target: self, action: #selector(modifiersChanged(_:)))
+        scrollMonitorLine = monitorLabel()
         remapCheck = NSButton(checkboxWithTitle: "X1/X2 → 后退/前进（⌘[ / ⌘]）",
                               target: self, action: #selector(remapChanged(_:)))
 
         let form = formGrid([
             ("滚轮速度", sliderRow(scrollSpeedSlider, scrollSpeedValue)),
+            ("", hintLabel("平滑滚动时 ×1 = 每格 100pt，约等于 Windows 上 Chrome / Edge 默认的 3 行；关闭平滑时是 macOS 自带滚动的倍率。")),
             ("", scrollInvertCheck),
-            ("", hintLabel("只影响鼠标的离散滚轮；触控板连续滚动原样放行。")),
+            ("平滑滚动", smoothCheck),
+            ("平滑度", sliderRow(smoothnessSlider, smoothnessValue)),
+            ("", hintLabel("单格动画时长：越长越顺滑、跟手越慢。动画中来了新的一格会接着当前速度滚，不会重新起步。")),
+            ("", accelCheck),
+            ("", modifiersCheck),
+            ("", hintLabel("按住 ⌘ / ⌃ 滚动时原样交给应用（缩放、系统辅助缩放）。只影响鼠标的离散滚轮；触控板连续滚动原样放行。")),
+            ("实时", scrollMonitorLine),
             ("侧键", remapCheck),
             ("", hintLabel("在 Safari / Chrome / Finder 等应用中作后退/前进。")),
         ])
@@ -397,13 +455,12 @@ final class SettingsWindow: NSObject {
         subtitle.font = .systemFont(ofSize: 12)
 
         let steps = bodyLabel(
-            "1. 授予辅助功能权限（下方按钮）\n" +
-            "2. 系统设置 → 鼠标 → 高级 → 关闭“指针加速”\n" +
-            "    读到原始计数时这一步可省，但取不到时需要它避免双重加速\n" +
-            "3. 在“指针”页边看实时监测边校准灵敏度")
+            "1. 授予辅助功能权限（下方按钮；滚轮、侧键与实时监测需要）\n" +
+            "2. 在“指针”页边看实时监测边校准灵敏度\n" +
+            "    系统的“指针加速”“跟踪速度”不用动，接管期间不起作用，退出后恢复")
         let curve = bodyLabel(
             "加速曲线取自 Windows 注册表 SmoothMouseXCurve / YCurve（五点实测值），" +
-            "按每次上报的原始计数查曲线、不看时间，与 Windows 行为一致。" +
+            "拟合后写进 macOS 原生指针加速，由系统按每次上报的计数查曲线、不看时间，与 Windows 行为一致。" +
             "在 Windows 上运行 scripts/read_curve.ps1 可重新导出。")
         let refs = hintLabel("参考：微软《Pointer Ballistics for Windows XP》；LinearMouse / Mac Mouse Fix / Mos",
                              width: Self.width - Self.margin * 2)
@@ -548,29 +605,29 @@ final class SettingsWindow: NSObject {
         guard window != nil else { return }
         let s = Settings.shared
         enableCheck.state = s.enabled ? .on : .off
-        mouseOnlyCheck.state = s.mouseOnly ? .on : .off
         modeSegments.selectedSegment = (s.mode == .windowsCurve) ? 0 : 1
         multiplierSlider.doubleValue = log2(s.multiplier)
         multiplierValue.stringValue = String(format: "×%.2f", s.multiplier)
         dpiAnchorCheck.state = s.dpiCompensation ? .on : .off
         let curveMode = s.mode == .windowsCurve
         dpiAnchorCheck.isEnabled = curveMode
-        pollHzPopUp.isEnabled = curveMode
         if let idx = Self.dpiOptions.enumerated().min(by: {
             abs($0.element - s.dpi) < abs($1.element - s.dpi)
         })?.offset {
             dpiPopUp.selectItem(at: idx)
         }
-        if s.pollHz == 0 {
-            pollHzPopUp.selectItem(at: 0)
-        } else if let idx = Self.pollHzOptions.enumerated().min(by: {
-            abs($0.element - s.pollHz) < abs($1.element - s.pollHz)
-        })?.offset {
-            pollHzPopUp.selectItem(at: idx + 1)
-        }
         scrollSpeedSlider.doubleValue = log2(s.scrollSpeed)
         scrollSpeedValue.stringValue = String(format: "×%.2f", s.scrollSpeed)
         scrollInvertCheck.state = s.scrollInvert ? .on : .off
+        smoothCheck.state = s.scrollSmooth ? .on : .off
+        accelCheck.state = s.scrollAcceleration ? .on : .off
+        modifiersCheck.state = s.scrollModifiers ? .on : .off
+        smoothnessSlider.doubleValue = s.scrollSmoothness * 1000
+        smoothnessValue.stringValue = String(format: "%.0f ms", s.scrollSmoothness * 1000)
+        smoothnessSlider.isEnabled = s.scrollSmooth
+        accelCheck.isEnabled = s.scrollSmooth
+        modifiersCheck.isEnabled = s.scrollSmooth
+        refreshScrollMonitor()
         remapCheck.state = s.remapSideButtons ? .on : .off
         if #available(macOS 13.0, *) {
             loginCheck.state = (SMAppService.mainApp.status == .enabled) ? .on : .off

@@ -9,46 +9,48 @@ final class Settings {
 
     struct Snapshot {
         let enabled: Bool
-        let mouseOnly: Bool
         let transferFunction: TransferFunction
         let scrollEnabled: Bool
         let scrollSpeed: Double
         let scrollInvert: Bool
+        let scrollSmooth: Bool
+        let scrollSmoothness: Double
+        let scrollAcceleration: Bool
+        let scrollModifiers: Bool
         let remapSideButtons: Bool
     }
 
     var snapshot: Snapshot {
-        Snapshot(enabled: enabled, mouseOnly: mouseOnly, transferFunction: transferFunction,
+        Snapshot(enabled: enabled, transferFunction: transferFunction,
                  scrollEnabled: scrollEnabled, scrollSpeed: scrollSpeed,
-                 scrollInvert: scrollInvert, remapSideButtons: remapSideButtons)
+                 scrollInvert: scrollInvert, scrollSmooth: scrollSmooth,
+                 scrollSmoothness: scrollSmoothness, scrollAcceleration: scrollAcceleration, scrollModifiers: scrollModifiers,
+                 remapSideButtons: remapSideButtons)
     }
 
     /// UserDefaults 键名集中定义（改名会丢失已保存的设置，勿动）
     private enum Key {
         static let enabled = "winmouse.enabled"
-        static let mouseOnly = "winmouse.mouseonly"
         static let mode = "winmouse.mode"
         static let multiplier = "winmouse.multiplier"
         static let dpi = "winmouse.dpi"
         static let dpiCompensation = "winmouse.dpi.compensation"
-        static let pollHz = "winmouse.pollhz"
         static let scrollEnabled = "winmouse.scroll.enabled"
         static let scrollSpeed = "winmouse.scroll.speed"
         static let scrollInvert = "winmouse.scroll.invert"
+        static let scrollSmooth = "winmouse.scroll.smooth"
+        static let scrollSmoothness = "winmouse.scroll.smoothness"
+        static let scrollAcceleration = "winmouse.scroll.accel"
+        static let scrollModifiers = "winmouse.scroll.modifiers"
         static let sideButtons = "winmouse.sidebuttons"
     }
 
     // MARK: 指针移动
 
+    /// 总开关：关闭时恢复 macOS 自带加速，滚轮与侧键也一并停用
     var enabled: Bool {
         get { d.object(forKey: Key.enabled) as? Bool ?? true }
         set { d.set(newValue, forKey: Key.enabled) }
-    }
-
-    /// 仅接管真实鼠标（HID 来源事件），放行触控板/软件合成的移动
-    var mouseOnly: Bool {
-        get { d.object(forKey: Key.mouseOnly) as? Bool ?? true }
-        set { d.set(newValue, forKey: Key.mouseOnly) }
     }
 
     var mode: TransferFunction.Mode {
@@ -78,24 +80,8 @@ final class Settings {
         set { d.set(newValue, forKey: Key.dpiCompensation) }
     }
 
-    /// 鼠标回报率 Hz；0 = 自动按 HID 事件间隔估计。曲线 X 轴按每次上报计数折算，
-    /// 手动值适合事件间隔不稳定的无线鼠标。
-    var pollHz: Double {
-        get {
-            let v = d.double(forKey: Key.pollHz)
-            return v == 0 || (125...8000).contains(v) ? v : 0
-        }
-        set { d.set(newValue, forKey: Key.pollHz) }
-    }
-
-    /// 静态曲线图使用的回报率（自动模式没有实时事件样本）
-    var effectivePollHz: Double {
-        pollHz > 0 ? pollHz : 1000
-    }
-
     var transferFunction: TransferFunction {
-        TransferFunction(mode: mode, multiplier: multiplier, dpi: dpi,
-                         dpiCompensation: dpiCompensation, pollHz: pollHz)
+        TransferFunction(mode: mode, multiplier: multiplier, dpi: dpi, dpiCompensation: dpiCompensation)
     }
 
     // MARK: 滚轮
@@ -105,7 +91,7 @@ final class Settings {
         set { d.set(newValue, forKey: Key.scrollEnabled) }
     }
 
-    /// 滚轮速度倍率（0.25×–8×）
+    /// 滚轮速度倍率（0.25×–8×）。平滑滚动时 ×1 = 每格 100pt；关闭平滑时为 macOS 自带滚动的倍率
     var scrollSpeed: Double {
         get {
             let v = d.double(forKey: Key.scrollSpeed)
@@ -118,6 +104,36 @@ final class Settings {
     var scrollInvert: Bool {
         get { d.bool(forKey: Key.scrollInvert) }
         set { d.set(newValue, forKey: Key.scrollInvert) }
+    }
+
+    /// 平滑滚动：每格固定距离 + 逐帧动画（替代 macOS 自带的滚轮加速）
+    var scrollSmooth: Bool {
+        get { d.object(forKey: Key.scrollSmooth) as? Bool ?? true }
+        set { d.set(newValue, forKey: Key.scrollSmooth) }
+    }
+
+    /// 平滑度：单格动画时长（秒，0.12–0.40）。越长越顺滑，跟手越慢
+    var scrollSmoothness: Double {
+        get {
+            let v = d.double(forKey: Key.scrollSmoothness)
+            return SmoothScroller.durationRange.contains(v) ? v : SmoothScroller.defaultDuration
+        }
+        set {
+            let r = SmoothScroller.durationRange
+            d.set(min(max(newValue, r.lowerBound), r.upperBound), forKey: Key.scrollSmoothness)
+        }
+    }
+
+    /// 平滑滚动时，快速连滚按频率加速
+    var scrollAcceleration: Bool {
+        get { d.object(forKey: Key.scrollAcceleration) as? Bool ?? true }
+        set { d.set(newValue, forKey: Key.scrollAcceleration) }
+    }
+
+    /// 平滑滚动时的修饰键：⇧ 横向、⌥ 精细（⌘/⌃ 始终原样放行）
+    var scrollModifiers: Bool {
+        get { d.object(forKey: Key.scrollModifiers) as? Bool ?? true }
+        set { d.set(newValue, forKey: Key.scrollModifiers) }
     }
 
     // MARK: 侧键

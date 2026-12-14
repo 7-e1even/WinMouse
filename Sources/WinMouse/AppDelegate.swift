@@ -7,6 +7,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var pollTimer: Timer?
     private var updateTimer: Timer?
+    /// 防 App Nap：菜单栏应用没窗口时会被系统降优先级、合并定时器，
+    /// 而 HID 层 tap 是阻塞式的——每个鼠标事件都要等回调返回，被降速就是光标滞后、顿挫
+    private var latencyActivity: NSObjectProtocol?
+    /// SIGTERM / SIGINT（kill、终端 Ctrl-C）：先恢复系统曲线再退出
+    private var signalSources: [DispatchSourceSignal] = []
 
     // 菜单项（refreshState 更新勾选态）
     private let enableItem = NSMenuItem()
@@ -14,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let linearItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let updateItem = NSMenuItem()
+    private let recordItem = NSMenuItem()
 
     // 更新状态：pendingRelease 非空时菜单项变为"下载并安装 vX.Y.Z"
     private var pendingRelease: Updater.Release?
@@ -22,9 +28,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        latencyActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "实时接管鼠标事件")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.menu = buildMenu()
+        MouseDevices.shared.onChange = {
+            // 新插入设备的 HID 服务稍晚才出现在事件系统里，分两次补同步
+            for delay in [0.3, 2.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { PointerAccel.shared.setNeedsSync() }
+            }
+        }
         MouseDevices.shared.start()
+        // 原生曲线不依赖辅助功能权限，启动即生效
+        PointerAccel.shared.start()
+        installSignalHandlers()
 
         // 首次启动弹一次系统授权提示；之后轮询，用户勾选后自动开始工作
         if !AXIsProcessTrusted() {
@@ -68,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let authItem = NSMenuItem()
         configure(authItem, "授权辅助功能…", #selector(openAuthPane(_:)))
         configure(updateItem, "检查更新…", #selector(updateClicked(_:)))
+        configure(recordItem, MoveRecorder.menuTitle, #selector(recordMovement(_:)))
         let quitItem = NSMenuItem()
         configure(quitItem, "退出 WinMouse", #selector(quit(_:)))
 
@@ -75,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             enableItem, .separator(),
             curveItem, linearItem, .separator(),
             settingsItem, loginItem, authItem, updateItem, .separator(),
+            recordItem, .separator(),
             quitItem,
         ]
         return menu
@@ -89,6 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func refreshState() {
         let trusted = AXIsProcessTrusted()
         if trusted { EventTap.shared.start() }
+        // 兜底：设备重新枚举、系统设置被改回（如重新关闭"指针加速"）后重新接管
+        PointerAccel.shared.sync()
 
         let running = trusted && EventTap.shared.isRunning
         // SF Symbols 模板图：随菜单栏深浅色自适应；取不到时回退 emoji
@@ -154,9 +176,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsWindow.shared.show()
     }
 
+    /// 诊断：下一次移动鼠标起录 15 秒逐事件数据（见 MoveRecorder）
+    @objc private func recordMovement(_ sender: Any?) {
+        MoveRecorder.request(seconds: 15)
+        recordItem.title = "录制已就绪：移动鼠标开始，持续 15 秒…"
+        recordItem.isEnabled = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            self?.recordItem.title = MoveRecorder.menuTitle
+            self?.recordItem.isEnabled = true
+        }
+    }
+
     @objc private func quit(_ sender: Any?) {
         EventTap.shared.stop()
         NSApp.terminate(nil)
+    }
+
+    /// 系统曲线不会随进程退出自动撤销，任何退出路径都要先恢复
+    func applicationWillTerminate(_ notification: Notification) {
+        PointerAccel.shared.restoreAll()
+    }
+
+    private func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN) // 交给 DispatchSource 在主线程处理
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler {
+                PointerAccel.shared.restoreAll()
+                exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
     }
 
     // MARK: - 自动更新

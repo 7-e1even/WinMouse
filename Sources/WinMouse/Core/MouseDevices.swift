@@ -34,6 +34,9 @@ private func _children(_ ioHidEvent: UnsafeMutableRawPointer) -> UnsafeMutableRa
 private let kPointerEventType: UInt32 = 17                     // kIOHIDEventTypePointer
 private let kPointerFieldX: UInt32 = kPointerEventType << 16    // kIOHIDEventFieldPointerX
 private let kPointerFieldY: UInt32 = kPointerFieldX | 1         // kIOHIDEventFieldPointerY
+private let kScrollEventType: UInt32 = 6                       // kIOHIDEventTypeScroll
+private let kScrollFieldX: UInt32 = kScrollEventType << 16      // kIOHIDEventFieldScrollX（水平）
+private let kScrollFieldY: UInt32 = kScrollFieldX | 1           // kIOHIDEventFieldScrollY（竖直）
 private let kAcceleratedFlag: UInt32 = 0x0001_0000             // kIOHIDAccelerated
 
 /// 事件底层 IOHIDEvent 里与指针相关的信息
@@ -50,26 +53,38 @@ extension CGEvent {
         guard let io = _copyIOHIDEvent(self) else { return HIDPointerInfo() }
         defer { _cfRelease(io) }
         let id = _senderID(io)
-        return HIDPointerInfo(senderID: id == 0 ? nil : id, rawDelta: rawPointerDelta(io, depth: 0))
+        return HIDPointerInfo(senderID: id == 0 ? nil : id,
+                              rawDelta: rawDelta(io, type: kPointerEventType,
+                                                 fieldX: kPointerFieldX, fieldY: kPointerFieldY, depth: 0))
+    }
+
+    /// 滚轮事件的原始格数（macOS 滚轮加速之前）；dx = 水平，dy = 竖直。取不到时为 nil。
+    /// 方向未必含"自然滚动"设置，只用其大小，方向以 CGEvent 自身增量为准。
+    var hidRawScroll: (dx: Double, dy: Double)? {
+        guard let io = _copyIOHIDEvent(self) else { return nil }
+        defer { _cfRelease(io) }
+        return rawDelta(io, type: kScrollEventType, fieldX: kScrollFieldX, fieldY: kScrollFieldY, depth: 0)
     }
 }
 
-/// 在事件树里找第一个"未加速"的相对指针事件，返回它的 X/Y。
+/// 在事件树里找第一个"未加速"的指定类型相对事件（指针 / 滚轮），返回它的 X/Y。
 ///
 /// macOS 的 IOHIDPointerScrollFilter 不改原事件：它把加速（含"跟踪速度"线性缩放）后的
 /// 结果拷贝成带 kIOHIDAccelerated 标记的子事件追加上去，原事件的 X/Y 仍是设备上报的
 /// 原始计数——正是 Windows 曲线要吃的输入。绝对坐标事件（绘图板）不是位移，跳过。
-private func rawPointerDelta(_ e: UnsafeMutableRawPointer, depth: Int) -> (dx: Double, dy: Double)? {
-    if _eventType(e) == kPointerEventType,
+private func rawDelta(_ e: UnsafeMutableRawPointer, type: UInt32, fieldX: UInt32, fieldY: UInt32,
+                      depth: Int) -> (dx: Double, dy: Double)? {
+    if _eventType(e) == type,
        _eventFlags(e) & kAcceleratedFlag == 0,
        _isAbsolute(e) == 0 {
-        return (_floatValue(e, kPointerFieldX), _floatValue(e, kPointerFieldY))
+        return (_floatValue(e, fieldX), _floatValue(e, fieldY))
     }
     guard depth < 4, let ref = _children(e) else { return nil }
     let children = Unmanaged<CFArray>.fromOpaque(ref).takeUnretainedValue()
     for i in 0..<CFArrayGetCount(children) {
         guard let child = CFArrayGetValueAtIndex(children, i) else { continue }
-        if let d = rawPointerDelta(UnsafeMutableRawPointer(mutating: child), depth: depth + 1) {
+        if let d = rawDelta(UnsafeMutableRawPointer(mutating: child), type: type,
+                            fieldX: fieldX, fieldY: fieldY, depth: depth + 1) {
             return d
         }
     }
@@ -88,7 +103,13 @@ final class MouseDevices {
 
     private var manager: IOHIDManager?
     private let lock = NSLock()
+    /// 鼠标设备（IOHIDDevice 服务）的 registryID
     private var registryIDs: Set<UInt64> = []
+    /// 事件 senderID → 是否来自某只鼠标（缓存；设备增减时清空）
+    private var verdicts: [UInt64: Bool] = [:]
+
+    /// 鼠标增减后回调（主线程）
+    var onChange: (() -> Void)?
 
     func start() {
         guard manager == nil else { return }
@@ -129,13 +150,53 @@ final class MouseDevices {
         }
         lock.lock()
         registryIDs = ids
+        verdicts = [:]
         lock.unlock()
+        onChange?()
     }
 
+    /// 事件的 senderID 是否来自已识别的鼠标。
+    ///
+    /// senderID 是"发出事件的服务"的 registryID，不一定是设备本身：DriverKit 鼠标（如 USB 游戏鼠标）
+    /// 的事件由设备下两层的 AppleUserHIDEventService 发出（设备 → IOHIDInterface → EventService），
+    /// 直接比对设备 ID 永远对不上，鼠标会被当成非鼠标放行、曲线完全不生效。
+    /// 所以沿 IOService 树往上找父节点，碰到已识别的鼠标设备即算；结果按 senderID 缓存，
+    /// 每个来源只在首个事件付一次查询开销。
     func contains(_ id: UInt64) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return registryIDs.contains(id)
+        if let v = verdicts[id] {
+            lock.unlock()
+            return v
+        }
+        let devices = registryIDs
+        lock.unlock()
+
+        let v = Self.belongs(id, toAnyOf: devices)
+        lock.lock()
+        if registryIDs == devices { verdicts[id] = v } // 期间设备集合变了就不缓存旧结论
+        lock.unlock()
+        return v
+    }
+
+    private static func belongs(_ id: UInt64, toAnyOf devices: Set<UInt64>) -> Bool {
+        if devices.contains(id) { return true }
+        guard !devices.isEmpty, let match = IORegistryEntryIDMatching(id) else { return false }
+        var entry = IOServiceGetMatchingService(kIOMainPortDefault, match) // 会消耗 match
+        guard entry != 0 else { return false }
+        defer { IOObjectRelease(entry) }
+        for _ in 0..<6 {
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else {
+                return false
+            }
+            IOObjectRelease(entry)
+            entry = parent
+            var pid: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(entry, &pid) == KERN_SUCCESS, devices.contains(pid) {
+                return true
+            }
+        }
+        return false
     }
 
     /// 当前枚举到的鼠标设备数（调试用）

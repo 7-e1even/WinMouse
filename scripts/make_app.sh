@@ -9,7 +9,8 @@ ARCH_ARGS=()
 for a in ${MAKE_APP_ARCHS:-}; do
     ARCH_ARGS+=(--arch "$a")
 done
-swift build -c release "${ARCH_ARGS[@]}"
+# ${arr[@]+...}：macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable
+swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
 
 APP=build/WinMouse.app
 rm -rf "$APP"

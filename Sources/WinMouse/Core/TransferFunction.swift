@@ -1,6 +1,7 @@
 import Foundation
 
-/// 指针传递函数：把"鼠标瞬时速度 (counts/ms)"映射为"光标增益"。
+/// 指针传递函数：把"每次上报的计数"映射为"光标增益"。
+/// 由 NativeCurve 拟合后写进 macOS 原生指针加速执行（见 PointerAccel）。
 ///
 /// Windows EPP（Win 8/8.1/10/11）实际运行的公式（Mark C. Cranness 逆向并实测验证，
 /// 见 donewmouseaccel 博客 "Out of sync and upside down"）：
@@ -11,7 +12,7 @@ import Foundation
 ///
 /// 屏幕按 100% 缩放（96 DPI）、滑块 6/11（EPP 下 ×1.0）时：
 /// 慢速 ×0.569、每报约 7.9 计数（X≈2.26）处 ×1.0、末点 ×2.54，再往外按末段斜率外推、趋近 ×2.69。
-/// 曲线只看"每次上报的计数"、不看时间，因此换算成手速时与回报率有关
+/// 曲线只看"每次上报的计数"、不看时间（macOS 原生加速同样逐报计算），因此换算成手速时与回报率有关
 /// （1000Hz 鼠标每报 7.9 计数 = 7.9 counts/ms；回报率越高加速来得越晚——与真实 Windows 一致）。
 ///
 /// 曲线数据取自 Windows 注册表 SmoothMouseXCurve / SmoothMouseYCurve（16.16 定点）。
@@ -58,21 +59,8 @@ struct TransferFunction {
     /// false（默认）= Windows 原生行为：曲线吃原始计数，高 DPI 鼠标更早进入加速段；
     /// true = 把每报计数折算回 400dpi 设计基准（拐点按手速固定）
     var dpiCompensation: Bool
-    /// 鼠标回报率 Hz（125–8000）；0 表示按 HID 事件间隔自动估计
-    var pollHz: Double = 1000
 
-    /// 曲线输入：等效"每次上报计数"。
-    /// 自动回报率时直接等于本事件的计数（时间项约掉，与 Windows 一样不看时间）；
-    /// 手动回报率时按 速度 × 上报周期 折算。
-    /// - Parameter speed: 瞬时鼠标速度，counts/ms（逐事件计算，与 Windows 一致不做平滑）
-    func reportCounts(speed: Double, sampleIntervalMs: Double? = nil) -> Double {
-        let rate = pollHz > 0
-            ? min(max(pollHz, 125), 8000)
-            : 1000.0 / max(sampleIntervalMs ?? 1, 0.125)
-        return speed * (1000.0 / min(max(rate, 125), 8000))
-    }
-
-    /// - Parameter counts: 每次上报计数（见 reportCounts）
+    /// - Parameter counts: 每次上报计数
     /// - Returns: 施加在原始位移上的总增益（含灵敏度倍率）
     func gain(reportCounts counts: Double) -> Double {
         switch mode {
@@ -86,10 +74,6 @@ struct TransferFunction {
             guard x > 0.0005 else { return multiplier * Self.slowGain }
             return multiplier * (interpolate(x) / x) * Self.screenScale
         }
-    }
-
-    func gain(speed: Double, sampleIntervalMs: Double? = nil) -> Double {
-        gain(reportCounts: reportCounts(speed: speed, sampleIntervalMs: sampleIntervalMs))
     }
 
     /// 五点折线插值；超出末点按末段斜率线性外推
